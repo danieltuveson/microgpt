@@ -7,57 +7,80 @@
 #include <limits.h>
 #include <math.h>
 #include <time.h>
+#include <errno.h>
 
-#define INIT_LINE_SIZE 5
-#define FILE_LINE_COUNT 33000
-#define FILE_NAME "names.txt"
+// #define FILE_LINE_COUNT 33000
+// #define FILE_NAME "data/names.txt"
+#define FILE_LINE_COUNT 1600
+#define FILE_NAME "data/tale_of_two_cities_book_1_no_spaces.txt"
+// #define FILE_LINE_COUNT 2010
+// #define FILE_NAME "data/tale_of_two_cities_book_1.txt"
+// #define FILE_LINE_COUNT 16109
+// #define FILE_NAME "data/tale_of_two_cities.txt"
 
 // This is basically a rough guess about how many values we will need to allocate
-#define VALUES_MAX 20000000
+#define VALUES_MAX 10000000
 typedef struct Value Value;
 
 #define VALUE_NUM_CHILDREN 2
 
 // Parameter parameters
-#define N_EMBD 16     // embedding dimension
-#define N_HEAD 4      // number of attention heads
-#define N_LAYER 1     // number of layers
-#define BLOCK_SIZE 16 // maximum sequence length
-#define HEAD_DIM (N_EMBD / N_HEAD) // dimension of each head
-#define DEFAULT_STD 0.08
-#define TEMPERATURE 0.5
+#define N_EMBD          16     // embedding dimension
+#define N_HEAD          4      // number of attention heads
+#define N_LAYER         1      // number of layers
+#define BLOCK_SIZE      8 // 16     // maximum sequence length
+#define HEAD_DIM        (N_EMBD / N_HEAD) // dimension of each head
+#define DEFAULT_STD     0.08
+#define TEMPERATURE     0.9
+
+#define VOCAB_SIZE_TARGET  1000L
+#define TOKENIZER_SAVE_FILE "tokens.bin"
 
 // Training constants
-#define LEARNING_RATE 0.01
-#define BETA1 0.85
-#define BETA2 0.99
-#define EPS_ADAM 1e-8
-// #define NUM_STEPS 1000
-// #define NUM_STEPS 300
-#define NUM_STEPS 30
+#define LEARNING_RATE  0.01
+#define BETA1          0.85
+#define BETA2          0.99
+#define EPS_ADAM       1e-8
+// #define NUM_STEPS      100
+#define NUM_STEPS 100
 
 typedef uint64_t Token;
 
 struct Value {
     double data;
     double grad;
-    Value *children[VALUE_NUM_CHILDREN];
     double local_grads[VALUE_NUM_CHILDREN];
+    Value *children[VALUE_NUM_CHILDREN];
 };
 
 // Array to store values in bump allocator
-size_t value_mem_idx = 0;
-Value value_mem[VALUES_MAX];
+typedef struct {
+    size_t value_mem_idx;
+    Value *value_mem;
+} Allocator;
+
+Allocator allocator;
+
+void allocator_init(void)
+{
+    allocator.value_mem_idx = 0;
+    allocator.value_mem = calloc(VALUES_MAX, sizeof(*allocator.value_mem));
+}
+
+void allocator_free(void)
+{
+    free(allocator.value_mem);
+}
 
 Value *value_alloc(void)
 {
-    assert(value_mem_idx < VALUES_MAX);
-    return value_mem + (value_mem_idx++);
+    assert(allocator.value_mem_idx < VALUES_MAX);
+    return allocator.value_mem + (allocator.value_mem_idx++);
 }
 
 void value_alloc_reset(void)
 {
-    value_mem_idx = 0;
+    allocator.value_mem_idx = 0;
 }
 
 typedef struct {
@@ -83,6 +106,10 @@ size_t readdocs(char **docs)
 {
 
     FILE *f = fopen(FILE_NAME, "r");
+    if (!f) {
+        fprintf(stderr, strerror(errno));
+        exit(1);
+    }
     char *lineptr = NULL;
     size_t n;
     ssize_t sz;
@@ -116,53 +143,99 @@ void shuffle(size_t count, char **docs)
     }
 }
 
-typedef struct Set Set;
+typedef struct SetNode SetNode;
 
-struct Set {
+struct SetNode {
     uintptr_t element;
-    Set *left;
-    Set *right;
+    uint64_t count;
+    SetNode *left;
+    SetNode *right;
 };
 
-Set *set_add(Set *set, uintptr_t element)
+typedef int (*SetCmp)(uintptr_t, SetNode *);
+
+typedef struct {
+    SetCmp cmp;
+    SetNode *root;
+} Set;
+
+int set_default_cmp(uintptr_t element, SetNode *node)
 {
-    if (!set) {
-        set = malloc(sizeof(*set));
-        set->element = element;
-        set->left = NULL;
-        set->right = NULL;
-        return set;
+    if (element < node->element) {
+        return -1;
+    } else if (element > node->element) {
+        return 1;
+    } else {
+        return 0;
     }
-    if (element < set->element) {
-        set->left = set_add(set->left, element);
-    } else if (element > set->element) {
-        set->right = set_add(set->right, element);
+}
+
+Set *set_new(SetCmp cmp)// int cmp(uintptr_t, SetNode *))
+{
+    Set *set = malloc(sizeof(*set));
+    if (cmp) {
+        set->cmp = cmp;
+    } else {
+        set->cmp = set_default_cmp;
     }
+    set->root = NULL;
     return set;
 }
 
-bool set_contains(Set *set, uintptr_t element)
+SetNode *set_node_add(SetNode *set_node, uintptr_t element, SetCmp cmp)
 {
-    if (!set) {
-        return false;
-    } else if (set->element == element) {
-        return true;
-    } else if (element < set->element) {
-        return set_contains(set->left, element);
-    } else {
-        return set_contains(set->right, element);
+    if (!set_node) {
+        set_node = malloc(sizeof(*set_node));
+        set_node->element = element;
+        set_node->left = NULL;
+        set_node->right = NULL;
+        return set_node;
     }
+    if (cmp(element, set_node) < 0) {
+        set_node->left = set_node_add(set_node->left, element, cmp);
+    } else if (cmp(element, set_node) > 0) {
+        set_node->right = set_node_add(set_node->right, element, cmp);
+    }
+    return set_node;
+}
+
+void set_add(Set *set, uintptr_t element)
+{
+    set->root = set_node_add(set->root, element, set->cmp);
+}
+
+uintptr_t set_node_lookup(SetNode *set_node, uintptr_t element, SetCmp cmp)
+{
+    if (!set_node) {
+        return 0;
+    } else if (cmp(element, set_node) < 0) {
+        return set_node_lookup(set_node->left, element, cmp);
+    } else if (cmp(element, set_node) > 0) {
+        return set_node_lookup(set_node->right, element, cmp);
+    } else {
+        return set_node->element;
+    }
+}
+
+uintptr_t set_lookup(Set *set, uintptr_t element)
+{
+    return set_node_lookup(set->root, element, set->cmp);
+}
+
+size_t set_node_size(SetNode *set_node)
+{
+    size_t count = 0;
+    if (!set_node) {
+        return count;
+    }
+    count += set_node_size(set_node->left);
+    count += set_node_size(set_node->right);
+    return count + 1;
 }
 
 size_t set_size(Set *set)
 {
-    size_t count = 0;
-    if (!set) {
-        return count;
-    }
-    count += set_size(set->left);
-    count += set_size(set->right);
-    return count + 1;
+    return set_node_size(set->root);
 }
 
 void left_pad(int pad)
@@ -170,29 +243,380 @@ void left_pad(int pad)
     for (int i = 0; i < pad; i++) printf(" ");
 }
 
-void set_print(Set *set, int pad)
+void set_node_print(SetNode *set_node, int pad)
 {
     left_pad(pad);
-    if (!set) {
+    if (!set_node) {
         printf("<>\n");
         return;
     }
-    printf("%lu:\n", set->element);
+    printf("%lu:\n", set_node->element);
     pad += 2;
-    set_print(set->left, pad);
-    set_print(set->right, pad);
+    set_node_print(set_node->left, pad);
+    set_node_print(set_node->right, pad);
+}
+
+void set_print(Set *set)
+{
+    set_node_print(set->root, 0);
+}
+
+void set_node_free(SetNode *set_node)
+{
+    if (!set_node) {
+        return;
+    }
+    set_node_free(set_node->left);
+    set_node_free(set_node->right);
+    free(set_node);
 }
 
 void set_free(Set *set)
 {
-    if (!set) {
-        return;
-    }
-    set_free(set->left);
-    set_free(set->right);
+    set_node_free(set->root);
     free(set);
 }
 
+typedef struct {
+    char **vocab;
+    Token BOS;
+    size_t vocab_size;
+} BytePairTokenizer;
+
+typedef struct {
+    long freq;
+    char *left;
+    char *right;
+} BytePair;
+
+
+int string_set_cmp(uintptr_t element, SetNode *node)
+{
+    char *str = (char *)element;
+    char *node_str = (char *)node->element;
+    return strcmp(str, node_str);
+}
+
+int byte_pair_set_cmp(uintptr_t element, SetNode *node)
+{
+    BytePair *pair = (BytePair *)element;
+    BytePair *node_pair = (BytePair *)node->element;
+    int cmp_left = strcmp(pair->left, node_pair->left);
+    if (cmp_left != 0) {
+        return cmp_left;
+    }
+    int cmp_right = strcmp(pair->right, node_pair->right);
+    if (cmp_right != 0) {
+        return cmp_right;
+    }
+    return 0;
+}
+
+size_t bpe_token_set_to_array(SetNode *set_node, char **vocab, size_t count)
+{
+    if (!set_node) return count;
+    count = bpe_token_set_to_array(set_node->left, vocab, count);
+    vocab[count++] = (char*)set_node->element;
+    count = bpe_token_set_to_array(set_node->right, vocab, count);
+    return count;
+}
+
+size_t build_pair_set(Set *set, char **vocab, uint64_t vocab_size, BytePair *mem)
+{
+    size_t mem_offset = 0;
+    for (size_t i = vocab_size; i > 0; i--) {
+        for (size_t j = vocab_size; j > 0; j--) {
+            BytePair *bp = mem + mem_offset;
+            bp->freq = 0;
+            bp->left = vocab[i-1];
+            bp->right = vocab[j-1];
+            assert(!set_lookup(set, (uintptr_t)bp));
+            mem_offset++;
+            set_add(set, (uintptr_t)bp);
+        }
+    }
+    return mem_offset;
+}
+
+void populate_pair_counts(Set *set, char **docs, size_t doc_count, size_t longest_pair_length)
+{
+    char *substr_left = malloc(longest_pair_length * 2 + 1);
+    char *substr_right = malloc(longest_pair_length * 2 + 1);
+    for (size_t i = 0; i < doc_count; i++) {
+        size_t doc_len = strlen(docs[i]);
+        for (size_t j = 0; j < doc_len && docs[i][j] != '\0'; j++) {
+            for (size_t k = 1; k <= longest_pair_length; k++) {
+                for (size_t pl = 1; pl <= k && (j + pl) < doc_len; pl++) {
+                    memcpy(substr_left, docs[i] + j, pl);
+                    substr_left[pl] = '\0';
+
+                    memcpy(substr_right, docs[i] + j + pl, k + 1 - pl);
+                    substr_right[k + 1 - pl] = '\0';
+                    // if (longest_pair_length > 1) printf("looking at pair (%s, %s)\n", substr_left, substr_right);
+
+                    BytePair bp;
+                    bp.freq = 0;
+                    bp.left = substr_left;
+                    bp.right = substr_right;
+                    BytePair *lookup = (BytePair *)set_lookup(set, (uintptr_t)&bp);
+                    if (lookup) {
+                        // printf("updated freq: %ld\n", lookup->freq);
+                        lookup->freq++;
+                    }
+                }
+            }
+        }
+    }
+    free(substr_left);
+    free(substr_right);
+}
+
+bool vocab_contains(char *left, char *right, char **vocab, size_t vocab_size)
+{
+    size_t left_len = strlen(left);
+    size_t right_len = strlen(right);
+    size_t new_len = left_len + right_len;
+    char *combined = malloc(new_len + 1);
+    combined[new_len] = '\0';
+    strcpy(combined, left);
+    strcat(combined, right);
+    for (size_t i = 0; i < vocab_size; i++) {
+        if (strcmp(vocab[i], combined) == 0) {
+            free(combined);
+            return true;
+        }
+    }
+    free(combined);
+    return false;
+}
+
+BytePair *get_most_common_pair(SetNode *set_node, BytePair *max, char **vocab, size_t vocab_size)
+{
+    if (!set_node) return max;
+
+    BytePair *current = (BytePair *)set_node->element;
+    if (current->freq > max->freq && !vocab_contains(current->left, current->right, vocab, vocab_size)) {
+        max = current;
+    }
+
+    BytePair *left_max = get_most_common_pair(set_node->left, max, vocab, vocab_size);
+    if (left_max->freq > max->freq && !vocab_contains(left_max->left, left_max->right, vocab, vocab_size)) {
+        max = left_max;
+    }
+
+    BytePair *right_max = get_most_common_pair(set_node->right, max, vocab, vocab_size);
+    if (right_max->freq > max->freq && !vocab_contains(right_max->left, right_max->right, vocab, vocab_size)) {
+        max = right_max;
+    }
+    return max;
+}
+
+static int strlen_cmp(const void *p1, const void *p2)
+{
+    size_t len1 = strlen(*(const char **)p1);
+    size_t len2 = strlen(*(const char **)p2);
+    if (len1 > len2) {
+        return -1;
+    } else if (len1 < len2) {
+        return 1;
+    } else {
+        return 0;
+    }
+}
+
+char *bp_to_string(BytePair *bp, size_t *longest_pair_length)
+{
+    size_t left_len = strlen(bp->left);
+    size_t right_len = strlen(bp->right);
+    size_t new_len = left_len + right_len;
+    char *str = malloc(new_len + 1);
+    str[new_len] = '\0';
+    if (new_len > *longest_pair_length) {
+        *longest_pair_length = new_len;
+    }
+    strcpy(str, bp->left);
+    strcat(str, bp->right);
+    return str;
+}
+
+typedef enum {
+    TE_NO_ERROR,
+    TE_COULD_NOT_OPEN_SAVE_FILE,
+    TE_MISMATCH_VOCAB_SIZE,
+} TokenizerError;
+
+TokenizerError bpe_tokenizer_save_to_file(BytePairTokenizer *tokenizer, char *file_name)
+{
+    FILE *f = fopen(file_name, "wb+");
+    if (!f) {
+        fprintf(stderr, "%s\n", strerror(errno));
+        return TE_COULD_NOT_OPEN_SAVE_FILE;
+    }
+    uint64_t vocab_size = tokenizer->vocab_size;
+    fwrite(&vocab_size, sizeof(vocab_size), 1, f);
+    uint64_t longest_word_length = strlen(tokenizer->vocab[0]);
+    fwrite(&longest_word_length, sizeof(longest_word_length), 1, f);
+    for (size_t i = 0; i < tokenizer->vocab_size - 1; i++) {
+        fwrite(tokenizer->vocab[i], sizeof(char), strlen(tokenizer->vocab[i]) + 1, f);
+    }
+    fclose(f);
+    return TE_NO_ERROR;
+}
+
+TokenizerError bpe_tokenizer_init_from_save(BytePairTokenizer *tokenizer, char *file_name)
+{
+    FILE *f = fopen(file_name, "rb");
+    if (!f) {
+        fprintf(stderr, "%s\n", strerror(errno));
+        return TE_COULD_NOT_OPEN_SAVE_FILE;
+    }
+    uint64_t vocab_size;
+    fread(&vocab_size, sizeof(vocab_size), 1, f);
+    if (vocab_size != VOCAB_SIZE_TARGET) {
+        fprintf(stderr, "cached vocab size has target size of %lu tokens but we are targeting %lu tokens\n", vocab_size, VOCAB_SIZE_TARGET);
+        return TE_MISMATCH_VOCAB_SIZE;
+    }
+    uint64_t longest_word_length;
+    fread(&longest_word_length, sizeof(longest_word_length), 1, f);
+    char **vocab = calloc(vocab_size, sizeof(*vocab));
+    for (size_t i = 0; i < vocab_size - 1; i++) {
+        char *str = calloc(longest_word_length + 1, sizeof(*str));
+        for (size_t j = 0; j <= longest_word_length; j++) {
+            assert(fread(str + j, sizeof(char), 1, f));
+            if (str[j] == '\0') {
+                break;
+            }
+        }
+        vocab[i] = str;
+    }
+    tokenizer->vocab = vocab;
+    tokenizer->BOS = vocab_size - 1;
+    tokenizer->vocab_size = vocab_size;
+    fclose(f);
+    return TE_NO_ERROR;
+}
+
+void bpe_tokenizer_init(BytePairTokenizer *tokenizer, char **docs, size_t doc_count)
+{
+    TokenizerError res = bpe_tokenizer_init_from_save(tokenizer, TOKENIZER_SAVE_FILE);
+    if (res == TE_NO_ERROR) {
+        printf("loading tokenization from previous run\n");
+        return;
+    }
+    Set *set = set_new(string_set_cmp);
+    for (size_t i = 0; i < doc_count; i++) {
+        for (size_t j = 0; docs[i][j] != '\0'; j++) {
+            char *str = malloc(2);
+            str[0] = docs[i][j];
+            str[1] = '\0';
+            if (set_lookup(set, (uintptr_t)str)) {
+                free(str);
+            } else {
+                set_add(set, (uintptr_t)str);
+            }
+        }
+    }
+    size_t vocab_size = set_size(set);
+    assert(vocab_size < VOCAB_SIZE_TARGET);
+    static_assert(VOCAB_SIZE_TARGET < INT32_MAX);
+    char **vocab = calloc(VOCAB_SIZE_TARGET, sizeof(*vocab));
+    bpe_token_set_to_array(set->root, vocab, 0);
+    set_free(set);
+    size_t longest_pair_length = 1;
+    printf("tokenizing input");
+    for (size_t i = vocab_size; i < VOCAB_SIZE_TARGET - 1; i++) {
+        printf(".");fflush(stdout);
+        if (i % 100 == 0) printf("\n");
+        size_t potential_pair_combos = vocab_size * vocab_size * longest_pair_length;
+        Set *set = set_new(byte_pair_set_cmp);
+        BytePair *mem = calloc(potential_pair_combos, sizeof(*mem));
+        potential_pair_combos = build_pair_set(set, vocab, vocab_size, mem);
+        populate_pair_counts(set, docs, doc_count, longest_pair_length);
+        BytePair max = {
+            .freq = 0,
+            .left = "a",
+            .right = "b",
+        };
+        max = *get_most_common_pair(set->root, &max, vocab, vocab_size);
+        vocab[vocab_size++] = bp_to_string(&max, &longest_pair_length);
+        free(mem);
+        set_free(set);
+    }
+    printf("\n");
+    qsort(vocab, vocab_size, sizeof(char *), strlen_cmp);
+    tokenizer->vocab = vocab;
+    tokenizer->BOS = vocab_size;
+    tokenizer->vocab_size = vocab_size + 1;
+    bpe_tokenizer_save_to_file(tokenizer, TOKENIZER_SAVE_FILE);
+}
+
+long bpe_tokenizer_index(BytePairTokenizer *tokenizer, char *str, size_t *chars_consumed)
+{
+    size_t input_len = strlen(str);
+    for (size_t i = 0; i < tokenizer->vocab_size - 1; i++) {
+        size_t word_len = strlen(tokenizer->vocab[i]);
+        if (word_len > input_len) continue;
+        if (memcmp(tokenizer->vocab[i], str, word_len) == 0) {
+            *chars_consumed = strlen(tokenizer->vocab[i]);
+            return (long)i;
+        }
+    }
+    return -1;
+}
+
+Token *bpe_tokenize(BytePairTokenizer *tokenizer, char *input, size_t input_len)
+{
+    Token *tokens = calloc(input_len + 2, sizeof(*tokens));
+    tokens[0] = tokenizer->BOS;
+    size_t chars_consumed;
+    for (size_t i = 0; i < input_len; i += chars_consumed) {
+        long index = bpe_tokenizer_index(tokenizer, input + i, &chars_consumed);
+        if (index < 0) {
+            fprintf(stderr, "unknown character '%c'\n", input[i]);
+            free(tokens);
+            return NULL;
+        }
+        tokens[i+1] = (Token)index;
+    }
+    tokens[input_len - 1] = tokenizer->BOS;
+    return tokens;
+}
+
+void bpe_tokenizer_clear(BytePairTokenizer *tokenizer)
+{
+    for (size_t i = 0; i < tokenizer->vocab_size - 1; i++) {
+        free(tokenizer->vocab[i]);
+    }
+    free(tokenizer->vocab);
+}
+
+
+long read_file(char *file_name, char **contents)
+{
+    FILE *f = fopen(file_name, "r");
+    if (!f) {
+        fprintf(stderr, strerror(errno));
+        return -1;
+    }
+
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -1;
+    }
+
+    long size = ftell(f);
+    rewind(f);
+    *contents = calloc(size + 1, sizeof(**contents));
+
+    int c;
+    for (long i = 0; (c = fgetc(f)) != -1; i++) {
+        (*contents)[i] = c;
+    }
+    fclose(f);
+    return size;
+}
+
+/*
 typedef struct {
     Set *set;
     uint8_t *array;
@@ -200,26 +624,26 @@ typedef struct {
     size_t vocab_size;
 } Tokenizer;
 
-size_t token_set_to_array(Set *set, uint8_t *array, size_t count)
+size_t token_set_to_array(SetNode *set_node, uint8_t *array, size_t count)
 {
-    if (!set) return count;
-    count = token_set_to_array(set->left, array, count);
-    array[count++] = set->element;
-    count = token_set_to_array(set->right, array, count);
+    if (!set_node) return count;
+    count = token_set_to_array(set_node->left, array, count);
+    array[count++] = set_node->element;
+    count = token_set_to_array(set_node->right, array, count);
     return count;
 }
 
-void tokenize_init(Tokenizer *tokenizer, size_t count, char **docs)
+void tokenizer_init(Tokenizer *tokenizer, size_t count, char **docs)
 {
-    Set *set = NULL;
+    Set *set = set_new(NULL);
     for (size_t i = 0; i < count; i++) {
         for (size_t j = 0; docs[i][j] != '\0' && docs[i][j] != '\n'; j++) {
-            set = set_add(set, docs[i][j]);
+            set_add(set, docs[i][j]);
         }
     }
     size_t len = set_size(set);
     uint8_t *array = calloc(len, sizeof(*array));
-    token_set_to_array(set, array, 0);
+    token_set_to_array(set->root, array, 0);
     // for (int i = 0; i < len; i++) {
     //     printf("array[%d]:%c\n", i, array[i]);
     // }
@@ -264,6 +688,7 @@ void tokenizer_clear(Tokenizer *tokenizer)
     set_free(tokenizer->set);
     free(tokenizer->array);
 }
+*/
 
 void value_print(Value *value, int depth)
 {
@@ -411,19 +836,18 @@ Vector *vector_clone(Vector *vector)
     return new;
 }
 
-Set *build_topo(Vector *topo, Set *visited, Value *v)
+void build_topo(Vector *topo, Set *visited, Value *v)
 {
-    if (!set_contains(visited, (uintptr_t)v)) {
-        visited = set_add(visited, (uintptr_t)v);
+    if (!set_lookup(visited, (uintptr_t)v)) {
+        set_add(visited, (uintptr_t)v);
         for (int i = 0; i < VALUE_NUM_CHILDREN; i++) {
             if (v->children[i]) {
-                visited = build_topo(topo, visited, v->children[i]);
+                build_topo(topo, visited, v->children[i]);
             }
         }
-        assert(topo->len < value_mem_idx);
+        assert(topo->len < allocator.value_mem_idx);
         topo->array[topo->len++] = v;
     }
-    return visited;
 }
 
 void backward(Value *value)
@@ -431,9 +855,10 @@ void backward(Value *value)
     if (!value) return;
     Vector topo = {
         .len = 0,
-        .array = calloc(value_mem_idx, sizeof(Value *)),
+        .array = calloc(allocator.value_mem_idx, sizeof(Value *)),
     };
-    Set *visited = build_topo(&topo, NULL, value);
+    Set *visited = set_new(NULL);
+    build_topo(&topo, visited, value);
     value->grad = 1;
     assert(topo.len > 0);
     for (int i = topo.len - 1; i >= 0; i--) {
@@ -556,11 +981,11 @@ void state_free(State *state_dict)
 
 void params_init(Parameters *params, size_t vocab_size)
 {
-    size_t start = value_mem_idx;
+    size_t start = allocator.value_mem_idx;
     state_init(&params->state_dict, vocab_size);
-    size_t stop = value_mem_idx;
+    size_t stop = allocator.value_mem_idx;
     params->len = stop - start;
-    params->values = value_mem + start;
+    params->values = allocator.value_mem + start;
     printf("num params: %lu\n", params->len);
     // for (size_t i = 0; i < 10; i++) {//params->len; i++) {
     //     printf("params->values[%lf]",params->values[i].data);
@@ -604,8 +1029,6 @@ Vector *softmax(Vector *logits)
     for (size_t i = 0; i < vector->len; i++) {
         Value *val = vector->array[i];
         vector->array[i] = value_div(val, total);
-        assert(0.0 <= vector->array[i]->data);
-        assert(vector->array[i]->data <= 1.0);
     }
     return vector;
 }
@@ -736,14 +1159,19 @@ Vector *gpt(State *state_dict, uint8_t token_id, size_t pos_id, Cache *cache)
     return logits;
 }
 
-void train(Parameters *params, Tokenizer *tokenizer, size_t doc_count, char **docs)
+int train(Parameters *params, BytePairTokenizer *tokenizer, size_t doc_count, char **docs)
 {
     double *m = calloc(params->len, sizeof(*m));
     double *v = calloc(params->len, sizeof(*v));
     for (size_t step = 0; step < NUM_STEPS; step++) {
         char *doc = docs[step % doc_count];
         size_t doc_len = strlen(doc);
-        uint8_t *tokens = tokenize(tokenizer, doc, doc_len); 
+        Token *tokens = bpe_tokenize(tokenizer, doc, doc_len); 
+        if (!tokens) {
+            free(m);
+            free(v);
+            return 0;
+        }
         size_t n = doc_len - 1 > BLOCK_SIZE ? BLOCK_SIZE : doc_len - 1;
         Cache cache[N_LAYER] = {0};
         Value *loss = value_new(0.0);
@@ -779,6 +1207,7 @@ void train(Parameters *params, Tokenizer *tokenizer, size_t doc_count, char **do
     }
     free(m);
     free(v);
+    return 1;
 }
 
 size_t random_choice(size_t vocab_size, Vector *weights)
@@ -804,14 +1233,16 @@ size_t random_choice(size_t vocab_size, Vector *weights)
     return index;
 }
 
-void inference(Parameters *params, Tokenizer *tokenizer)
+void inference(Parameters *params, BytePairTokenizer *tokenizer)
 {
     Value *v_temp = value_new(TEMPERATURE);
-    printf("\n--- inference (new, hallucinated names) ---\n");
+    printf("\n--- start of inference ---\n");
     for (size_t sample_idx = 0; sample_idx < 20; sample_idx++) {
         Cache cache[N_LAYER] = {0};
-        uint8_t token_id = tokenizer->BOS;
-        char sample[BLOCK_SIZE+1] = {0};
+        Token token_id = tokenizer->BOS;
+        char *sample[BLOCK_SIZE+1] = {0};
+        printf("sample %2ld:", sample_idx+1);
+        fflush(stdout);
         for (size_t pos_id = 0; pos_id < BLOCK_SIZE; pos_id++) {
             Vector *logits = gpt(&params->state_dict, token_id, pos_id, cache);
             Vector *logits_temp = vector_new(logits->len);
@@ -824,40 +1255,53 @@ void inference(Parameters *params, Tokenizer *tokenizer)
             vector_free(logits_temp);
             vector_free(probs);
 
-            // printf("token[%d]: %c", token_id, tokenizer->array[token_id]);
+            // printf("token[%d]: %c", token_id, tokenizer->vocab[token_id]);
             if (token_id == tokenizer->BOS) {
                 break;
             }
-            sample[pos_id] = tokenizer->array[token_id];
+            sample[pos_id] = tokenizer->vocab[token_id];
+            printf("%s", sample[pos_id]);
+            fflush(stdout);
         }
-        printf("sample %2ld: %s\n", sample_idx+1, sample);
+        printf("\n");
         cache_clear(cache);
     }
 }
 
-int main(void)
+int do_everything()
 {
+    allocator_init();
     random_init();
 
     // Tokenize
     char **docs = calloc(FILE_LINE_COUNT, sizeof(char*));
     size_t count = readdocs(docs);
+    assert(count > 0);
     shuffle(count, docs);
 
-    Tokenizer tokenizer;
-    tokenize_init(&tokenizer, count, docs);
+    BytePairTokenizer tokenizer;
+    bpe_tokenizer_init(&tokenizer, docs, count);
 
     // Init parameters
     Parameters params;
     params_init(&params, tokenizer.vocab_size);
 
     // GPT
-    train(&params, &tokenizer, count, docs);
-    inference(&params, &tokenizer);
+    int ret = train(&params, &tokenizer, count, docs);
+    if (ret) {
+        inference(&params, &tokenizer);
+    }
 
-    params_free(&params);
-    tokenizer_clear(&tokenizer);
     free_docs(count, docs);
     free(docs);
-    return 0;
+    // free(text);
+    bpe_tokenizer_clear(&tokenizer);
+    params_free(&params);
+    allocator_free();
+    return !ret;
+}
+
+int main(void)
+{
+    do_everything();
 }

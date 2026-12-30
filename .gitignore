@@ -1,0 +1,6 @@
+gpt
+*.bin
+*.o
+*.a
+*.swp
+*.dSYM
