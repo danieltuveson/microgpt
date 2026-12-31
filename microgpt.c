@@ -11,15 +11,15 @@
 
 // #define FILE_LINE_COUNT 33000
 // #define FILE_NAME "data/names.txt"
-#define FILE_LINE_COUNT 1600
-#define FILE_NAME "data/tale_of_two_cities_book_1_no_spaces.txt"
+// #define FILE_LINE_COUNT 1600
+// #define FILE_NAME "data/tale_of_two_cities_book_1_no_spaces.txt"
 // #define FILE_LINE_COUNT 2010
 // #define FILE_NAME "data/tale_of_two_cities_book_1.txt"
 // #define FILE_LINE_COUNT 16109
 // #define FILE_NAME "data/tale_of_two_cities.txt"
+// #define FILE_LINE_COUNT 996
+// #define FILE_NAME "data/amalg.bas"
 
-// This is basically a rough guess about how many values we will need to allocate
-#define VALUES_MAX 10000000
 typedef struct Value Value;
 
 #define VALUE_NUM_CHILDREN 2
@@ -28,21 +28,23 @@ typedef struct Value Value;
 #define N_EMBD          16     // embedding dimension
 #define N_HEAD          4      // number of attention heads
 #define N_LAYER         1      // number of layers
-#define BLOCK_SIZE      8 // 16     // maximum sequence length
+#define BLOCK_SIZE      16     // maximum sequence length
 #define HEAD_DIM        (N_EMBD / N_HEAD) // dimension of each head
 #define DEFAULT_STD     0.08
-#define TEMPERATURE     0.9
+#define TEMPERATURE     0.5
 
-#define VOCAB_SIZE_TARGET  1000L
-#define TOKENIZER_SAVE_FILE "tokens.bin"
+#define VOCAB_SIZE_TARGET  28L // 500L
+#define TOKENIZER_SAVE_FILE (FILE_NAME".tokens.bin")
 
 // Training constants
 #define LEARNING_RATE  0.01
 #define BETA1          0.85
 #define BETA2          0.99
 #define EPS_ADAM       1e-8
-// #define NUM_STEPS      100
-#define NUM_STEPS 100
+#define NUM_STEPS      10
+
+// This is basically a rough guess about how many values we will need to allocate
+#define VALUES_MAX (10 * N_EMBD * N_HEAD * N_LAYER * BLOCK_SIZE * VOCAB_SIZE_TARGET)
 
 typedef uint64_t Token;
 
@@ -72,8 +74,11 @@ void allocator_free(void)
     free(allocator.value_mem);
 }
 
+size_t max_mem_usage = 0;
+
 Value *value_alloc(void)
 {
+    if (allocator.value_mem_idx > max_mem_usage) max_mem_usage = allocator.value_mem_idx + 1;
     assert(allocator.value_mem_idx < VALUES_MAX);
     return allocator.value_mem + (allocator.value_mem_idx++);
 }
@@ -114,14 +119,29 @@ size_t readdocs(char **docs)
     size_t n;
     ssize_t sz;
     size_t i;
+    size_t blanks = 0;
     for (i = 0; (sz = getline(&lineptr, &n, f)) != -1; i++) {
         assert(i + 1 <= FILE_LINE_COUNT);
-        docs[i] = lineptr;
+        size_t len = strlen(lineptr);
+        if (len > 0 && lineptr[len-1] == '\n') {
+            lineptr[len-1] = '\0';
+            len--;
+        }
+        if (len == 0) {
+            free(lineptr);
+            blanks++;
+        } else {
+            docs[i-blanks] = lineptr;
+        }
         lineptr = NULL;
     }
     free(lineptr);
     fclose(f);
-    return i;
+    if (i - blanks == 0) {
+        fprintf(stderr, "blank document");
+        exit(0);
+    }
+    return i - blanks;
 }
 
 void free_docs(size_t count, char **docs)
@@ -1164,12 +1184,14 @@ int train(Parameters *params, BytePairTokenizer *tokenizer, size_t doc_count, ch
     double *m = calloc(params->len, sizeof(*m));
     double *v = calloc(params->len, sizeof(*v));
     for (size_t step = 0; step < NUM_STEPS; step++) {
+        size_t mem_start = allocator.value_mem_idx;
         char *doc = docs[step % doc_count];
         size_t doc_len = strlen(doc);
         Token *tokens = bpe_tokenize(tokenizer, doc, doc_len); 
         if (!tokens) {
             free(m);
             free(v);
+            allocator.value_mem_idx = mem_start;
             return 0;
         }
         size_t n = doc_len - 1 > BLOCK_SIZE ? BLOCK_SIZE : doc_len - 1;
@@ -1180,9 +1202,6 @@ int train(Parameters *params, BytePairTokenizer *tokenizer, size_t doc_count, ch
             uint8_t target_id = tokens[pos_id + 1];
             Vector *logits = gpt(&params->state_dict, token_id, pos_id, cache);
             Vector *probs = softmax(logits);
-            // printf("logits[%lu]=%lf\n", idx, logits->array[idx]->data);
-            // printf("probs[%lu]=%lf\n", target_id, probs->array[target_id]->data);
-            // printf("probs->len %lu, target_id: %u\n", probs->len, target_id);
             Value *loss_t = value_neg(value_log(probs->array[target_id]));
             loss = value_add(loss, loss_t);
             vector_free(probs);
@@ -1201,10 +1220,13 @@ int train(Parameters *params, BytePairTokenizer *tokenizer, size_t doc_count, ch
             p->data -= lr_t * p->grad;
             p->grad = 0;
         }
-        printf("step %4ld / %4d | loss %4f\n", step+1, NUM_STEPS, loss->data);
+        printf("step %4ld / %4d | loss %4f\r", step+1, NUM_STEPS, loss->data);
+        fflush(stdout);
         cache_clear(cache);
         free(tokens);
+        allocator.value_mem_idx = mem_start;
     }
+    printf("\n");
     free(m);
     free(v);
     return 1;
@@ -1238,6 +1260,7 @@ void inference(Parameters *params, BytePairTokenizer *tokenizer)
     Value *v_temp = value_new(TEMPERATURE);
     printf("\n--- start of inference ---\n");
     for (size_t sample_idx = 0; sample_idx < 20; sample_idx++) {
+        size_t mem_start = allocator.value_mem_idx;
         Cache cache[N_LAYER] = {0};
         Token token_id = tokenizer->BOS;
         char *sample[BLOCK_SIZE+1] = {0};
@@ -1265,6 +1288,7 @@ void inference(Parameters *params, BytePairTokenizer *tokenizer)
         }
         printf("\n");
         cache_clear(cache);
+        allocator.value_mem_idx = mem_start;
     }
 }
 
